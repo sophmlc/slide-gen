@@ -1,0 +1,9 @@
+pandas
+openpyxl
+python-pptx
+beautifulsoup4
+httpx
+Pillow
+streamlit
+pytest
+respx
