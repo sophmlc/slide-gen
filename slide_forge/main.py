@@ -4,11 +4,16 @@ CLI entry point for slide-forge.
 from __future__ import annotations
 
 import argparse
+
+from dotenv import load_dotenv
+load_dotenv(dotenv_path=".env.local")
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+from slide_forge.ai_analyst import DataAnalyst
+from slide_forge.ai_designer import SlideDesigner
 from slide_forge.brand_researcher import BrandResearcher
 from slide_forge.data_processor import DataProcessor
 from slide_forge.models import DataSummary, SlideConfig
@@ -117,6 +122,16 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Maximum number of slides to generate (default: 10).",
     )
+    parser.add_argument(
+        "--audience",
+        default=None,
+        metavar="TEXT",
+        help=(
+            "Optional context about the intended audience "
+            "(e.g. 'senior leadership team', 'quarterly board meeting'). "
+            "Passed to the AI analyst to tailor insights."
+        ),
+    )
     return parser
 
 
@@ -147,7 +162,11 @@ def main(argv: list[str] | None = None) -> int:
     # CLI mode: validate required arguments
     missing = [
         flag
-        for flag, val in (("--data", args.data), ("--company", args.company), ("--title", args.title))
+        for flag, val in (
+            ("--data", args.data),
+            ("--company", args.company),
+            ("--title", args.title),
+        )
         if not val
     ]
     if missing:
@@ -162,23 +181,28 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nLoading data from '{args.data}'...")
     processor = DataProcessor()
     try:
-        _df, summary = processor.load(args.data)
+        df, summary = processor.load(args.data)
     except (FileNotFoundError, ValueError) as exc:
         print(f"\nError: {exc}", file=sys.stderr)
         return 1
 
-    # 2. Display the DataSummary
     print_summary(summary)
 
-    # 3. Build slide config
+    # 2. AI analysis
+    print("\nAnalysing data with AI...")
+    analyst = DataAnalyst()
+    plan = analyst.analyse(df, summary, args.title, audience_context=args.audience)
+    print(f"  Narrative arc: {plan.narrative_arc}")
+    print(f"  {len(plan.insights)} insight(s) identified.")
+
+    # 3. Brand research
     output_path = resolve_output_path(args.title, args.output)
-    _config = SlideConfig(
+    config = SlideConfig(
         title=args.title,
         subtitle=args.subtitle,
         max_slides=args.max_slides,
     )
 
-    # 4. Brand research
     print(f"\nResearching brand from {args.company}...")
     researcher = BrandResearcher()
     brand, brand_report = researcher.research_with_report(args.company)
@@ -194,11 +218,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"    {key:<20}: {value}")
     print("=" * 60)
 
+    # 4. AI slide design
+    print("\nDesigning slides with AI...")
+    designer = SlideDesigner()
+    design_spec = designer.design(plan, brand, slide_count=config.max_slides)
+    print(f"  {len(design_spec.slides)} slide(s) specified.")
+
     # 5. Slide generation
     print("\nGenerating slides...")
     generator = SlideGenerator()
     generated_path = generator.generate(
-        _df, summary, brand, _config, output_path=output_path
+        df, summary, brand, config,
+        output_path=output_path,
+        plan=plan,
+        design_spec=design_spec,
     )
     n_slides = len(__import__("pptx").Presentation(str(generated_path)).slides)
     print(f"\n{n_slides} slides generated at {generated_path}")

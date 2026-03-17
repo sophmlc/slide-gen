@@ -395,3 +395,178 @@ def test_overflow_slide_contains_all_headings(generator, sample_df_and_summary, 
     assert "Additional Observations" in texts or any(
         f.heading in texts for f in summary.findings
     )
+
+
+# ---------------------------------------------------------------------------
+# Test 14: AI-driven rendering — icon shapes present
+# ---------------------------------------------------------------------------
+
+
+def _make_design_spec_with_icon(icon_name: str = "chart-bar"):
+    """Build a minimal SlideDesignSpec with an insight slide that has an icon."""
+    from slide_forge.models import (
+        HighlightStat,
+        SlideDesignSpec,
+        SlideLayout,
+        SlideSpec,
+    )
+
+    return SlideDesignSpec(slides=[
+        SlideSpec(
+            slide_type="title",
+            headline="Test Title",
+            layout=SlideLayout(),
+        ),
+        SlideSpec(
+            slide_type="insight",
+            headline="London drives revenue",
+            body="London accounts for 40% of total revenue.",
+            so_what="Invest more in London.",
+            chart_type="bar",
+            chart_data_spec={"y_column": "revenue"},
+            icon=icon_name,
+            highlight_stat=HighlightStat(value="40%", label="of total revenue"),
+            layout=SlideLayout(
+                chart_width_pct=55,
+                chart_position="right",
+                text_position="left",
+                so_what_style="accent_box",
+            ),
+        ),
+        SlideSpec(
+            slide_type="closing",
+            headline="Takeaways",
+            items=["London drives growth", "Q4 is critical"],
+            closing_statement="Focus on what works.",
+            icon="target",
+            layout=SlideLayout(),
+        ),
+    ])
+
+
+def test_ai_path_icon_shapes_present(generator, sample_df_and_summary, default_brand):
+    """AI rendering path: an insight slide with an icon should have extra shapes."""
+    df, summary = sample_df_and_summary
+    config = SlideConfig(title="Icon Test")
+    design_spec = _make_design_spec_with_icon("chart-bar")
+
+    out = TEST_OUT / "ai_icon.pptx"
+    path = generator.generate(
+        df, summary, default_brand, config,
+        output_path=out,
+        design_spec=design_spec,
+    )
+    prs = Presentation(str(path))
+    # Slide 2 (index 1) is the insight slide
+    insight_slide = prs.slides[1]
+    # Should have more than just text boxes (icon adds at least one shape)
+    assert len(insight_slide.shapes) >= 2
+
+
+def test_ai_path_all_three_slide_types_present(
+    generator, sample_df_and_summary, default_brand
+):
+    """AI path: title, insight and closing slides should all be generated."""
+    df, summary = sample_df_and_summary
+    config = SlideConfig(title="Types Test")
+    design_spec = _make_design_spec_with_icon()
+    out = TEST_OUT / "ai_types.pptx"
+    path = generator.generate(
+        df, summary, default_brand, config,
+        output_path=out,
+        design_spec=design_spec,
+    )
+    prs = Presentation(str(path))
+    assert len(prs.slides) == 3
+
+
+# ---------------------------------------------------------------------------
+# Test 15: AI-driven rendering — stat highlight at large font size
+# ---------------------------------------------------------------------------
+
+
+def test_ai_path_stat_highlight_large_font(
+    generator, sample_df_and_summary, default_brand
+):
+    """The stat highlight value should be rendered at >= 60pt."""
+    df, summary = sample_df_and_summary
+    config = SlideConfig(title="Stat Test")
+    design_spec = _make_design_spec_with_icon()
+    out = TEST_OUT / "ai_stat.pptx"
+    path = generator.generate(
+        df, summary, default_brand, config,
+        output_path=out,
+        design_spec=design_spec,
+    )
+    prs = Presentation(str(path))
+    insight_slide = prs.slides[1]
+
+    # Find any run with a font size >= 60pt (stat highlight)
+    large_font_found = False
+    for shape in insight_slide.shapes:
+        if not shape.has_text_frame:
+            continue
+        for para in shape.text_frame.paragraphs:
+            for run in para.runs:
+                try:
+                    if run.font.size and run.font.size >= 60 * 12700:  # 60pt in EMU
+                        large_font_found = True
+                except Exception:
+                    pass
+
+    assert large_font_found, "No large-font stat highlight found on insight slide"
+
+
+# ---------------------------------------------------------------------------
+# Test 16: AI-driven rendering — So What? callout box present
+# ---------------------------------------------------------------------------
+
+
+def test_ai_path_so_what_box_present(
+    generator, sample_df_and_summary, default_brand
+):
+    """Insight slides with so_what_style='accent_box' should have a filled shape."""
+    df, summary = sample_df_and_summary
+    config = SlideConfig(title="SoWhat Test")
+    design_spec = _make_design_spec_with_icon()
+    out = TEST_OUT / "ai_sowhat.pptx"
+    path = generator.generate(
+        df, summary, default_brand, config,
+        output_path=out,
+        design_spec=design_spec,
+    )
+    prs = Presentation(str(path))
+    insight_slide = prs.slides[1]
+
+    # The so_what box is a filled shape (rounded rect or rect) — check any filled shape
+    filled_shapes = []
+    for shape in insight_slide.shapes:
+        try:
+            from pptx.enum.shapes import MSO_SHAPE_TYPE
+            if shape.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE:
+                if shape.fill.type is not None:
+                    filled_shapes.append(shape)
+        except Exception:
+            pass
+
+    assert filled_shapes, "No filled auto-shapes found on insight slide (expected so_what box)"
+
+
+# ---------------------------------------------------------------------------
+# Test 17: generate() backward compatibility — design_spec=None uses fallback
+# ---------------------------------------------------------------------------
+
+
+def test_fallback_path_used_when_no_design_spec(
+    generator, sample_df_and_summary, default_brand
+):
+    """Calling generate() without design_spec should use the old fallback path."""
+    df, summary = sample_df_and_summary
+    config = SlideConfig(title="Fallback Path Test", max_slides=5)
+    out = TEST_OUT / "fallback_path.pptx"
+    path = generator.generate(df, summary, default_brand, config, output_path=out)
+    prs = Presentation(str(path))
+    # Fallback always includes title, overview and summary slides
+    assert len(prs.slides) >= 3
+    texts = " ".join(_slide_texts(prs.slides[1]))
+    assert "Data Overview" in texts

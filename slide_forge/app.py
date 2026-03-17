@@ -2,20 +2,26 @@
 Streamlit web interface for slide-forge.
 
 Run with:
-    streamlit run slide_forge/app.py
+    python -m streamlit run slide_forge/app.py
 
 The public ``run_pipeline`` function at the top of this module can be imported
 and called independently of Streamlit — it is used by the UI and by tests.
 """
 from __future__ import annotations
 
+from dotenv import load_dotenv
+load_dotenv(dotenv_path=".env.local")
+
 import io
+import os
 import tempfile
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
+from slide_forge.ai_analyst import DataAnalyst
+from slide_forge.ai_designer import SlideDesigner
 from slide_forge.brand_researcher import BrandResearcher
 from slide_forge.data_processor import DataProcessor
 from slide_forge.models import BrandProfile, SlideConfig
@@ -34,6 +40,7 @@ def run_pipeline(
     max_slides: int,
     brand_overrides: dict | None = None,
     output_path: Path | None = None,
+    audience_context: str | None = None,
 ) -> Path:
     """Run the full slide-forge pipeline and return the path to the .pptx file.
 
@@ -46,15 +53,18 @@ def run_pipeline(
         title: Presentation title.
         subtitle: Optional subtitle.
         max_slides: Maximum number of slides to generate.
-        brand_overrides: Optional dict of BrandProfile field overrides, e.g.
-            ``{"primary_colour": "#FF0000", "font_name": "Arial"}``.
+        brand_overrides: Optional dict of BrandProfile field overrides.
         output_path: Where to write the .pptx. Defaults to output/<slug>.pptx.
+        audience_context: Optional description of the intended audience.
 
     Returns:
         Path to the generated .pptx file.
     """
     processor = DataProcessor()
     df, summary = processor.load(data_path)
+
+    analyst = DataAnalyst()
+    plan = analyst.analyse(df, summary, title, audience_context=audience_context)
 
     researcher = BrandResearcher()
     brand, _ = researcher.research_with_report(company_url)
@@ -70,8 +80,16 @@ def run_pipeline(
         max_slides=max_slides,
     )
 
+    designer = SlideDesigner()
+    design_spec = designer.design(plan, brand, slide_count=max_slides)
+
     generator = SlideGenerator()
-    return generator.generate(df, summary, brand, config, output_path=output_path)
+    return generator.generate(
+        df, summary, brand, config,
+        output_path=output_path,
+        plan=plan,
+        design_spec=design_spec,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +164,16 @@ def _slide_titles_from_bytes(pptx_bytes: bytes) -> tuple[int, list[str]]:
     return len(prs.slides), titles
 
 
+def _api_key_warning() -> None:
+    """Show a warning if ANTHROPIC_API_KEY is not set."""
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        st.warning(
+            "**ANTHROPIC_API_KEY not set.** "
+            "AI-powered analysis and design will fall back to mechanical mode. "
+            "Set the environment variable to enable AI features."
+        )
+
+
 # ---------------------------------------------------------------------------
 # Streamlit page sections
 # ---------------------------------------------------------------------------
@@ -163,6 +191,13 @@ def _section_upload() -> None:
             type=["csv", "xlsx", "xls", "json"],
             key="uploaded_file",
             help="CSV, Excel (.xlsx / .xls), or JSON.",
+        )
+        st.text_area(
+            "Who is this presentation for? (optional)",
+            placeholder="e.g. Senior leadership, board meeting, team review",
+            key="audience_context",
+            height=80,
+            help="This context is passed to the AI analyst to tailor insights.",
         )
 
     with col_cfg:
@@ -200,7 +235,6 @@ def _section_data_preview() -> bool:
     st.divider()
     st.subheader("Step 2 — Data preview")
 
-    # Load with caching
     try:
         df, summary = _cached_load(uploaded.getvalue(), uploaded.name)
         st.session_state["df"] = df
@@ -260,10 +294,84 @@ def _section_data_preview() -> bool:
     return True
 
 
+def _do_ai_analysis() -> None:
+    """Run DataAnalyst and persist the PresentationPlan in session state."""
+    df = st.session_state.get("df")
+    summary = st.session_state.get("summary")
+    title = st.session_state.get("pres_title", "").strip() or "Presentation"
+    audience = st.session_state.get("audience_context", "").strip() or None
+
+    if df is None or summary is None:
+        return
+
+    with st.spinner("Analysing your data..."):
+        try:
+            analyst = DataAnalyst()
+            plan = analyst.analyse(df, summary, title, audience_context=audience)
+            st.session_state["plan"] = plan
+        except Exception as exc:
+            st.error(f"Analysis failed: {exc}")
+            st.session_state.pop("plan", None)
+
+
+def _section_ai_analysis() -> bool:
+    """Render Step 3: AI analysis results with option to re-analyse.
+
+    Returns True if a PresentationPlan is available in session state.
+    """
+    st.divider()
+    st.subheader("Step 3 — AI analysis")
+
+    _api_key_warning()
+
+    # Auto-run on first visit (no plan yet)
+    if st.session_state.get("plan") is None:
+        _do_ai_analysis()
+
+    plan = st.session_state.get("plan")
+
+    if plan is None:
+        st.error("Analysis could not complete. Please try again.")
+        return False
+
+    # Show results
+    st.markdown(f"**Narrative arc:** {plan.narrative_arc}")
+
+    with st.expander("Executive summary", expanded=True):
+        st.markdown(plan.executive_summary)
+
+    st.markdown(f"**{len(plan.insights)} insight(s) identified:**")
+    for i, insight in enumerate(plan.insights, 1):
+        with st.expander(f"{i}. {insight.headline}", expanded=False):
+            st.markdown(insight.body)
+            if insight.so_what:
+                st.markdown(f"**So what:** {insight.so_what}")
+
+    # Re-analyse button
+    st.caption("Not happy with the analysis? Add guidance below and re-analyse.")
+    guidance = st.text_area(
+        "Additional guidance (optional)",
+        placeholder="e.g. Focus on regional trends, ignore the cost column",
+        key="reanalyse_guidance",
+        height=60,
+    )
+    if st.button("Re-analyse", key="btn_reanalyse"):
+        # Apply any guidance by appending to audience context
+        base_audience = st.session_state.get("audience_context", "").strip()
+        if guidance.strip():
+            combined = f"{base_audience}. Additional focus: {guidance.strip()}" if base_audience else guidance.strip()
+            st.session_state["audience_context"] = combined
+        st.session_state.pop("plan", None)
+        _do_ai_analysis()
+        st.rerun()
+
+    return True
+
+
 def _section_brand_research() -> None:
     """Render the 'Research Brand' button and trigger research when clicked."""
     st.divider()
-    st.subheader("Step 3 — Extract brand identity")
+    st.subheader("Step 4 — Extract brand identity")
 
     url = st.session_state.get("company_url", "")
     if not url:
@@ -272,16 +380,14 @@ def _section_brand_research() -> None:
             "You can also skip this and enter brand details manually."
         )
 
-    if st.button("Research Brand & Process Data", type="primary", key="btn_research"):
+    if st.button("Research Brand", type="primary", key="btn_research"):
         _do_brand_research(url)
 
 
 def _do_brand_research(url: str) -> None:
     """Run BrandResearcher and persist results in session state."""
-    # Clear any previously edited brand values so colour pickers reset
     for k in ("edit_primary", "edit_secondary", "edit_accent", "edit_font", "edit_tagline"):
         st.session_state.pop(k, None)
-    # Clear any previously generated file
     st.session_state.pop("pptx_bytes", None)
 
     with st.spinner("Researching brand identity — this may take a few seconds..."):
@@ -310,17 +416,15 @@ def _do_brand_research(url: str) -> None:
 
 
 def _section_brand_review_and_edit() -> None:
-    """Render Steps 3 & 4 side by side: brand preview (left) and editing (right)."""
+    """Render Steps 4 & 5 side by side: brand preview (left) and editing (right)."""
     brand: BrandProfile = st.session_state["brand"]
     report: dict = st.session_state.get("brand_report", {})
 
     col_preview, col_edit = st.columns(2)
 
-    # ---- Left column: preview ----
     with col_preview:
-        st.markdown("#### Step 3 — Brand profile")
+        st.markdown("#### Brand profile")
 
-        # Extraction report badges
         skip_keys = {"status", "fetch_error"}
         badge_rows = [
             (k, v)
@@ -359,9 +463,8 @@ def _section_brand_review_and_edit() -> None:
         else:
             st.markdown("**Logo:** *Not found*")
 
-    # ---- Right column: editing ----
     with col_edit:
-        st.markdown("#### Step 4 — Adjust brand details")
+        st.markdown("#### Step 5 — Adjust brand details")
         st.caption("Any changes here override the extracted values when generating slides.")
 
         primary = st.color_picker(
@@ -396,7 +499,6 @@ def _section_brand_review_and_edit() -> None:
             key="edit_logo",
         )
 
-        # Push edits back onto the brand object in session state
         brand.primary_colour = primary
         brand.secondary_colour = secondary
         brand.accent_colour = accent or None
@@ -412,9 +514,9 @@ def _section_brand_review_and_edit() -> None:
 
 
 def _section_generate() -> None:
-    """Render Step 5: the generate button and download area."""
+    """Render Step 6: the generate button and download area."""
     st.divider()
-    st.subheader("Step 5 — Generate and download")
+    st.subheader("Step 6 — Generate and download")
 
     title: str = st.session_state.get("pres_title", "").strip()
     subtitle: str = st.session_state.get("pres_subtitle", "").strip()
@@ -428,6 +530,7 @@ def _section_generate() -> None:
         brand: BrandProfile = st.session_state["brand"]
         df: pd.DataFrame = st.session_state["df"]
         summary = st.session_state["summary"]
+        plan = st.session_state.get("plan")
 
         config = SlideConfig(
             title=title,
@@ -435,11 +538,23 @@ def _section_generate() -> None:
             max_slides=max_slides,
         )
 
+        with st.spinner("Designing your slides..."):
+            try:
+                # Run AI designer (or fallback if no API key)
+                designer = SlideDesigner()
+                design_spec = designer.design(plan, brand, slide_count=max_slides) if plan else None
+            except Exception:
+                design_spec = None
+
         with st.spinner("Building your slides..."):
             try:
                 out_dir = Path("output")
                 out_dir.mkdir(exist_ok=True)
-                path = SlideGenerator().generate(df, summary, brand, config)
+                path = SlideGenerator().generate(
+                    df, summary, brand, config,
+                    plan=plan,
+                    design_spec=design_spec,
+                )
                 pptx_bytes = path.read_bytes()
                 st.session_state["pptx_bytes"] = pptx_bytes
                 st.session_state["pptx_filename"] = path.name
@@ -459,7 +574,6 @@ def _section_generate() -> None:
             st.session_state["n_slides"] = None
             st.session_state["slide_titles"] = []
 
-    # Download area — shown whenever bytes are available
     if st.session_state.get("pptx_bytes"):
         n = st.session_state.get("n_slides")
         filename = st.session_state.get("pptx_filename", "presentation.pptx")
@@ -507,6 +621,11 @@ def main() -> None:
     data_ok = _section_data_preview()
 
     if data_ok:
+        analysis_ok = _section_ai_analysis()
+    else:
+        analysis_ok = False
+
+    if analysis_ok:
         _section_brand_research()
 
     if st.session_state.get("brand") is not None:
